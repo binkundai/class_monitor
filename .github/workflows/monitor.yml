@@ -1,0 +1,31 @@
+name: Ledu Class Monitor
+
+on:
+  schedule:
+    # 北京时间 07:00 - 00:45，每 15 分钟运行一次（对应 UTC 23:00 - 16:45）
+    - cron: '*/15 0-16,23 * * *'
+    # 北京时间 01:00 补跑最后一次（对应 UTC 17:00）
+    - cron: '0 17 * * *'
+  workflow_dispatch:
+  
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install requests
+        run: pip install requests
+
+      - name: Run monitor
+        env:
+          LEDU_AUTH: ${{ secrets.LEDU_AUTH }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: python ledu_monitor.py
