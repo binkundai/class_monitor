@@ -21,7 +21,7 @@ COURSES = [
         "classId": "e754e4cdb2b5455bb3b7088c99aac5ce",
         "registerId": "cf65b3c832e74e18a7fdf6df0f8cff7e",
         "lessons": [
-            ("L15", "1eb77c21668245a891156cd1eff9c279"),  # 12月18/19日
+            #("L15", "1eb77c21668245a891156cd1eff9c279"),  # 12月18/19日
             ("L16", "1b414080a5a1454e845c94857296aa9f"),  # 12月25日
             ("L17", "4ce832502a4144d9b6b93d2aa11daa05"),  # 1月4日
         ],
