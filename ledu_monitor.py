@@ -12,14 +12,17 @@ TARGET_TEACHERS = ["杨传芬"]
 CLASS_KEYWORDS = ["S3A"]
 TIME_KEYWORDS = []  # 偏好时段过滤，例如 ["S1", "S2", "周五"]，留空表示不限
 
-MAX_PAGES = 10  # 单讲最大翻页数，防止异常死循环
+MAX_ADJUST_PAGES = 10    # 单讲调课最大翻页数
+MAX_TRANSFER_PAGES = 15  # 整期转班最大翻页数
+TRANSFER_PAGE_SIZE = 20
 
-# 秋季班（剩3讲）+ 冬季班（7讲）+ 春季班（17讲），共 27 讲
+# 秋季班（仅单讲调课）+ 冬季班（转班+单讲）+ 春季班（转班+单讲）
 COURSES = [
     {
         "course_name": "秋季班(S3A)",
         "classId": "e754e4cdb2b5455bb3b7088c99aac5ce",
         "registerId": "cf65b3c832e74e18a7fdf6df0f8cff7e",
+        "monitor_transfer": False,
         "lessons": [
             #("L15", "1eb77c21668245a891156cd1eff9c279"),  # 12月18/19日
             ("L16", "1b414080a5a1454e845c94857296aa9f"),  # 12月25日
@@ -30,6 +33,7 @@ COURSES = [
         "course_name": "冬季班(S3A)",
         "classId": "8f4a8eb75a62468980685b485e1550bc",
         "registerId": "63ff5fc91f0f4967bdadb95f65fc937f",
+        "monitor_transfer": True,
         "lessons": [
             ("L1", "f1d324be36e24a7aa75f5e336471ee28"),
             ("L2", "81867be28bdf4b8fb0184796928c5eba"),
@@ -44,6 +48,7 @@ COURSES = [
         "course_name": "春季班(S3A)",
         "classId": "b63bec637f2046ab90cb3d205ff3b44c",
         "registerId": "f8aa19343a3543d88b5e8b225c1d2be2",
+        "monitor_transfer": True,
         "lessons": [
             ("L1", "acf0944cafbb4daeb6d31df93c06fc06"),
             ("L2", "e8a47df4aa204bae82dd789776f1a312"),
@@ -66,7 +71,10 @@ COURSES = [
     },
 ]
 
-URL = "https://app.ledupeiyou.com/backstage/xes/change/v2/adjust/course/targetList"
+ADJUST_URL = "https://app.ledupeiyou.com/backstage/xes/change/v2/adjust/course/targetList"
+TRANSFER_URL = "https://app.ledupeiyou.com/backstage/xes/changeClass/v1/course/targetList"
+
+AUTH_ERR_KEYWORDS = ("登录", "token", "Token", "失效", "认证", "权限", "鉴权", "过期")
 
 # 从环境变量 / GitHub Secrets 读取敏感凭证
 RAW_AUTH = os.environ.get("LEDU_AUTH", "").strip()
@@ -113,7 +121,7 @@ HEADERS = {
     "timestamp": "1797172506178",
 }
 
-# ================= 2. 工具与核心逻辑 =================
+# ================= 2. 通用工具函数 =================
 
 session = requests.Session()
 session.headers.update(HEADERS)
@@ -128,7 +136,6 @@ def log(msg: str):
 
 
 def notify_mac(title: str, body: str):
-    """仅在 macOS 本地调试时触发桌面通知，GitHub Actions Linux 环境自动跳过"""
     if sys.platform != "darwin":
         return
     try:
@@ -163,7 +170,122 @@ def send_telegram(text: str):
             log(f"Telegram 推送异常: {e}")
 
 
-def build_payload(class_id: str, register_id: str, lesson_id: str, page: int) -> dict:
+# ================= 3. 整期转班监控 =================
+
+def build_transfer_payload(class_id: str, register_id: str, page: int) -> dict:
+    return {
+        "classId": class_id,
+        "registerId": register_id,
+        "classState": 11,
+        "oldClassState": 11,
+        "originClassState": 11,
+        "originalClassState": 11,
+        "sourceClassState": 11,
+        "page": page,
+        "pageNum": page,
+        "pageNo": page,
+        "pageIndex": page,
+        "pageSize": TRANSFER_PAGE_SIZE,
+    }
+
+
+def check_transfer_course(course_name: str, class_id: str, register_id: str):
+    task_name = f"整期转班-{course_name}"
+    hits = []
+    seen_class_ids = set()
+    pages_fetched = 0
+
+    for page in range(1, MAX_TRANSFER_PAGES + 1):
+        try:
+            resp = session.post(
+                TRANSFER_URL,
+                json=build_transfer_payload(class_id, register_id, page),
+                timeout=20,
+            )
+            if resp.status_code in (401, 403):
+                return hits, f"{task_name}: HTTP {resp.status_code} Token可能已失效"
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as e:
+            log(f"[{task_name}] 第 {page} 页请求异常: {e}")
+            break
+
+        error_code = data.get("error_code")
+        if error_code != 0:
+            msg = data.get("error_msg") or data.get("msg") or str(data)
+            log(f"[{task_name}] 接口异常 ({error_code}): {msg}")
+            if any(k in msg for k in AUTH_ERR_KEYWORDS):
+                return hits, f"{task_name}: ({error_code}) {msg}"
+            break
+
+        pages_fetched = page
+        res_data = data.get("data") or {}
+        target_list = res_data.get("targetList") or []
+
+        if not target_list:
+            break
+
+        new_class_count = 0
+        for item in target_list:
+            cid = item.get("classId") or ""
+            if cid and cid in seen_class_ids:
+                continue
+            if cid:
+                seen_class_ids.add(cid)
+            new_class_count += 1
+
+            # 1) 校验老师
+            teachers = item.get("teachers") or []
+            matched_teachers = [
+                t.get("teacherName", "")
+                for t in teachers
+                if t.get("teacherName", "") in TARGET_TEACHERS
+            ]
+            if not matched_teachers:
+                continue
+
+            # 2) 校验班型（严格过滤 S3A）
+            class_name = item.get("className") or ""
+            if CLASS_KEYWORDS and not any(k.lower() in class_name.lower() for k in CLASS_KEYWORDS):
+                continue
+
+            # 3) 校验是否可转入
+            button_text = item.get("buttonText") or ""
+            if item.get("supportTransferClassStatus") == 0 or any(k in button_text for k in ("满", "不可")):
+                continue
+
+            # 4) 提取上课时间（兼容普通直播班和自习室班）
+            study_room = item.get("studyRoomInfo") or {}
+            display_time = (
+                item.get("classTimeDisplay")
+                or study_room.get("bindingClassTimeDisplay")
+                or "时间待确认"
+            )
+            if TIME_KEYWORDS and not any(k in display_time for k in TIME_KEYWORDS):
+                continue
+
+            t_str = "/".join(matched_teachers)
+            btn_tag = f"[{button_text}]" if button_text else ""
+            hits.append(f"• {t_str} {btn_tag} {class_name}\n  时间：{display_time}")
+
+        # 未满一页说明已是最后一页
+        if len(target_list) < TRANSFER_PAGE_SIZE:
+            break
+
+        # 防止分页参数未生效导致重复翻页
+        if page > 1 and new_class_count == 0:
+            log(f"[{task_name}] ⚠️ 第 {page} 页全部为重复班级，提前结束翻页")
+            break
+
+        time.sleep(random.uniform(0.3, 0.6))
+
+    log(f"[{task_name}] 完成（扫描 {pages_fetched} 页，共 {len(seen_class_ids)} 个可选班，命中 {len(hits)} 个）")
+    return hits, None
+
+
+# ================= 4. 单讲调课监控 =================
+
+def build_adjust_payload(class_id: str, register_id: str, lesson_id: str, page: int) -> dict:
     return {
         "classId": class_id,
         "registerId": register_id,
@@ -210,11 +332,11 @@ def check_lesson(task_name: str, class_id: str, register_id: str, lesson_id: str
     seen_slots = set()
     pages_fetched = 0
 
-    for page in range(1, MAX_PAGES + 1):
+    for page in range(1, MAX_ADJUST_PAGES + 1):
         try:
             resp = session.post(
-                URL,
-                json=build_payload(class_id, register_id, lesson_id, page),
+                ADJUST_URL,
+                json=build_adjust_payload(class_id, register_id, lesson_id, page),
                 timeout=20,
             )
             if resp.status_code in (401, 403):
@@ -229,7 +351,7 @@ def check_lesson(task_name: str, class_id: str, register_id: str, lesson_id: str
         if error_code != 0:
             msg = data.get("error_msg") or data.get("msg") or str(data)
             log(f"[{task_name}] 接口异常 ({error_code}): {msg}")
-            if any(k in msg for k in ("登录", "token", "Token", "失效", "认证", "权限", "鉴权", "过期")):
+            if any(k in msg for k in AUTH_ERR_KEYWORDS):
                 return hits, f"{task_name}: ({error_code}) {msg}"
             break
 
@@ -288,13 +410,36 @@ def check_lesson(task_name: str, class_id: str, register_id: str, lesson_id: str
     return hits, None
 
 
+# ================= 5. 主流程 =================
+
+def handle_fatal_error(fatal_err: str):
+    alert = f"⚠️ 乐读监控鉴权异常（请更新 LEDU_AUTH）\n{fatal_err}"
+    notify_mac("乐读监控鉴权异常", fatal_err)
+    send_telegram(alert)
+    sys.exit(1)
+
+
 def main():
     if not RAW_AUTH:
         log("错误：环境变量 LEDU_AUTH 为空，请在 GitHub Secrets 中配置")
         sys.exit(1)
 
-    all_hit_blocks = []
+    transfer_hit_blocks = []
+    adjust_hit_blocks = []
 
+    # 第一步：扫描整期转班（冬 + 春）
+    for course in COURSES:
+        if not course.get("monitor_transfer"):
+            continue
+        c_name = course["course_name"]
+        hits, fatal_err = check_transfer_course(c_name, course["classId"], course["registerId"])
+        if fatal_err:
+            handle_fatal_error(fatal_err)
+        if hits:
+            transfer_hit_blocks.append(f"【整期转班 - {c_name}】\n" + "\n".join(hits))
+        time.sleep(random.uniform(0.5, 1.0))
+
+    # 第二步：扫描单讲调课（秋 + 冬 + 春）
     for course in COURSES:
         c_name = course["course_name"]
         for lesson_label, lesson_id in course["lessons"]:
@@ -303,28 +448,27 @@ def main():
                 task_name, course["classId"], course["registerId"], lesson_id
             )
             if fatal_err:
-                alert = f"⚠️ 乐读监控鉴权异常（请更新 LEDU_AUTH）\n{fatal_err}"
-                notify_mac("乐读监控鉴权异常", fatal_err)
-                send_telegram(alert)
-                sys.exit(1)
-
+                handle_fatal_error(fatal_err)
             if hits:
-                all_hit_blocks.append(f"【{task_name}】\n" + "\n".join(hits))
-
+                adjust_hit_blocks.append(f"【单讲调课 - {task_name}】\n" + "\n".join(hits))
             time.sleep(random.uniform(0.5, 1.0))
 
-    if all_hit_blocks:
-        msg = (
-            f"🎉 乐读发现目标老师空位！\n"
-            f"时间：{now_beijing()}\n\n"
-            + "\n\n".join(all_hit_blocks)
-        )
+    # 汇总推送
+    sections = []
+    if transfer_hit_blocks:
+        sections.append("🚨 发现整期转班名额！\n" + "\n\n".join(transfer_hit_blocks))
+    if adjust_hit_blocks:
+        sections.append("🎉 发现单讲调课空位！\n" + "\n\n".join(adjust_hit_blocks))
+
+    if sections:
+        msg = f"⏰ 乐读监控命中（{now_beijing()}）\n\n" + "\n\n━━━━━━━━━━\n\n".join(sections)
         log(">>> 本轮汇总命中:\n" + msg)
-        notify_mac("乐读发现杨传芬空位！", all_hit_blocks[0])
+        notify_mac("乐读发现杨传芬名额！", sections[0])
         send_telegram(msg)
     else:
-        total = sum(len(c["lessons"]) for c in COURSES)
-        log(f"本轮 {total} 讲扫描完毕，暂无杨传芬(S3A)空位。")
+        transfer_cnt = sum(1 for c in COURSES if c.get("monitor_transfer"))
+        lesson_cnt = sum(len(c["lessons"]) for c in COURSES)
+        log(f"本轮 {transfer_cnt} 期转班 + {lesson_cnt} 讲调课扫描完毕，暂无杨传芬(S3A)名额。")
 
 
 if __name__ == "__main__":
