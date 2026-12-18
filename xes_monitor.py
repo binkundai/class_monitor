@@ -13,7 +13,7 @@ import requests
 TARGET_TEACHER_NAMES = ["张晓婷"]
 TARGET_TEACHER_EMPNOS = {"040096"}
 
-PAGE_SIZE = 50       # 尝试拉大单页条数减少请求次数；若后端强制按10条返回，脚本会自动兼容
+PAGE_SIZE = 20       # 学而思后端限制为 1~20 的整数
 MAX_PAGES = 40       # 单讲最大翻页保护
 
 # 仅监控寒假(7讲) + 春季(15讲)
