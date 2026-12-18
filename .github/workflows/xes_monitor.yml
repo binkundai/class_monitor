@@ -27,6 +27,8 @@ jobs:
         env:
           XES_AUTH: ${{ secrets.XES_AUTH }}
           XES_IDENTITY_JSON: ${{ secrets.XES_IDENTITY_JSON }}
+          XES_BOBO_AUTH: ${{ secrets.XES_BOBO_AUTH }}
+          XES_BOBO_IDENTITY_JSON: ${{ secrets.XES_BOBO_IDENTITY_JSON }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python xes_monitor.py
