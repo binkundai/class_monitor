@@ -10,67 +10,27 @@ import requests
 
 # ================= 1. 核心配置区 =================
 
-TARGET_TEACHER_NAMES = ["张晓婷"]
-TARGET_TEACHER_EMPNOS = {"040096"}
-
 PAGE_SIZE = 20       # 学而思后端限制为 1~20 的整数
 MAX_PAGES = 40       # 单讲最大翻页保护
-
-# 服务端预过滤：按张晓婷工号(040096) + S班筛选，每讲压缩为 1 页
-FILTER_ITEM = {
-    "adjustClassTimes": [],
-    "adjustTeachers": [
-        {
-            "teacherEmpNo": "040096",
-            "teacherType": 0,
-        }
-    ],
-    "venues": [],
-    "classModelLevelId": "",
-    "classCapacityLabels": [],
-    "classTimes": [],
-    "classConditionDiffs": [],  # 置空，避免服务端把真正的 S 班滤掉
-    "transferTeachers": [],
-}
-
-# 仅监控寒假(7讲) + 春季(15讲)
-COURSES = [
-    {
-        "course_name": "二年级寒假S",
-        "classId": "db0211c77eda466cbbe1e7882f4e35b4",
-        "registerId": "258363eb66e44673a7dfad6b3c8dd8fe",
-        "classState": 13,
-    },
-    {
-        "course_name": "二年级春季S",
-        "classId": "0428bc3dd7474cb59c32b2d83e0b1f3f",
-        "registerId": "c2712a64ab6f4f5c96f90f612ebe77f5",
-        "classState": 13,
-    },
-]
 
 LESSON_LIST_URL = "https://mini.speiyou.com/backstage/mini/change/v1/adjust/lesson/list"
 TARGET_LIST_URL = "https://mini.speiyou.com/backstage/mini/change/v1/adjust/course/targetList"
 
 AUTH_ERR_KEYWORDS = ("登录", "token", "Token", "失效", "认证", "权限", "鉴权", "过期", "签名")
 
-# 从环境变量 / GitHub Secrets 读取敏感凭证
-XES_AUTH = os.environ.get("XES_AUTH", "").strip()
-XES_IDENTITY_RAW = os.environ.get("XES_IDENTITY_JSON", "").strip()
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
 
 BASE_HEADERS = {
     "Host": "mini.speiyou.com",
     "Connection": "keep-alive",
-    "authorization": XES_AUTH,
     "area": "021",
     "cityCode": "021",
     "local_city": "021",
     "area_code": "021",
     "client_type": "6",
     "app_id": "wxbe6637760b9554c8",
-    "selectedGradeId": "7",
+    "selectedGradeId": "7",  # 默认值，各账号可在 IDENTITY_JSON 中覆盖
     "xweb_xhr": "1",
     "v": "4.2.19",
     "version": "4.2.19",
@@ -89,29 +49,53 @@ BASE_HEADERS = {
     ),
 }
 
+# 多账号监控配置
+ACCOUNTS = [
+    {
+        "account_name": "嘟嘟",
+        "auth_env": "XES_AUTH",
+        "identity_env": "XES_IDENTITY_JSON",
+        "target_teacher_names": ["张晓婷"],
+        "target_teacher_empnos": {"040096"},
+        "courses": [
+            {
+                "course_name": "二年级寒假S",
+                "classId": "db0211c77eda466cbbe1e7882f4e35b4",
+                "registerId": "258363eb66e44673a7dfad6b3c8dd8fe",
+                "classState": 13,
+            },
+            {
+                "course_name": "二年级春季S",
+                "classId": "0428bc3dd7474cb59c32b2d83e0b1f3f",
+                "registerId": "c2712a64ab6f4f5c96f90f612ebe77f5",
+                "classState": 13,
+            },
+        ],
+    },
+    {
+        "account_name": "啵啵",
+        "auth_env": "XES_BOBO_AUTH",
+        "identity_env": "XES_BOBO_IDENTITY_JSON",
+        "target_teacher_names": ["吴寿旺", "王连爽", "王涵枭"],
+        "target_teacher_empnos": {"348410", "042872", "055047"},
+        "courses": [
+            {
+                "course_name": "三年级寒假S",
+                "classId": "dbe0e2bcfae14911b2d9e2d9e44ea68a",
+                "registerId": "78f60dd13523478d8ca02091f91089a3",
+                "classState": 13,
+            },
+            {
+                "course_name": "三年级春季S",
+                "classId": "7b6ba97d76ce4dea8cfd2403f7d8e3ce",
+                "registerId": "b8e3611a9c774d98af0cf382408c9462",
+                "classState": 13,
+            },
+        ],
+    },
+]
+
 # ================= 2. 通用工具函数 =================
-
-session = requests.Session()
-
-
-def init_session():
-    if not XES_AUTH:
-        log("错误：环境变量 XES_AUTH 为空，请在 GitHub Secrets 中配置")
-        sys.exit(1)
-
-    headers = dict(BASE_HEADERS)
-    if XES_IDENTITY_RAW:
-        try:
-            identity = json.loads(XES_IDENTITY_RAW)
-            headers.update({str(k): str(v) for k, v in identity.items()})
-        except Exception as e:
-            log(f"错误：XES_IDENTITY_JSON 解析失败: {e}")
-            sys.exit(1)
-    else:
-        log("警告：未配置 XES_IDENTITY_JSON，可能触发鉴权或参数缺失")
-
-    session.headers.update(headers)
-
 
 def now_beijing() -> str:
     return datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
@@ -156,41 +140,78 @@ def send_telegram(text: str):
             log(f"Telegram 推送异常: {e}")
 
 
-def handle_fatal_error(fatal_err: str):
-    alert = f"⚠️ 学而思监控鉴权异常（请更新 XES_AUTH）\n{fatal_err}"
-    notify_mac("学而思监控鉴权异常", fatal_err)
-    send_telegram(alert)
-    sys.exit(1)
+def build_session(account: dict):
+    acc_name = account["account_name"]
+    auth_env = account["auth_env"]
+    id_env = account["identity_env"]
+
+    auth_val = os.environ.get(auth_env, "").strip()
+    if not auth_val:
+        return None, f"环境变量 {auth_env} 为空，请在 GitHub Secrets 中配置"
+
+    headers = dict(BASE_HEADERS)
+    headers["authorization"] = auth_val
+
+    id_raw = os.environ.get(id_env, "").strip()
+    if id_raw:
+        try:
+            identity = json.loads(id_raw)
+            headers.update({str(k): str(v) for k, v in identity.items()})
+        except Exception as e:
+            return None, f"环境变量 {id_env} JSON 解析失败: {e}"
+    else:
+        log(f"[{acc_name}] 警告：未配置 {id_env}，可能触发鉴权或参数缺失")
+
+    sess = requests.Session()
+    sess.headers.update(headers)
+    return sess, None
+
+
+def build_filter_item(empnos: set) -> dict:
+    """按目标老师工号做服务端预过滤，班型留空交由本地正则精准把关"""
+    return {
+        "adjustClassTimes": [],
+        "adjustTeachers": [
+            {"teacherEmpNo": emp, "teacherType": 0}
+            for emp in sorted(empnos)
+        ],
+        "venues": [],
+        "classModelLevelId": "",
+        "classCapacityLabels": [],
+        "classTimes": [],
+        "classConditionDiffs": [],
+        "transferTeachers": [],
+    }
 
 
 # ================= 3. 筛选与扫描逻辑 =================
 
 def is_target_s_class(class_name: str) -> bool:
-    """严格匹配 S 班，排除 S预备 等其他班型"""
+    """严格匹配 S 班（含 3S 等），排除 S预备 / A+ 等其他班型"""
     name = (class_name or "").strip()
     if not name or "预备" in name:
         return False
     return bool(re.search(r"S(?:$|班|\s|（|\()", name))
 
 
-def match_target_teacher(teachers: list) -> str:
+def match_target_teacher(teachers: list, target_names: list, target_empnos: set) -> str:
     matched = []
     for t in teachers or []:
         t_name = str(t.get("teacherName") or "")
         t_emp = str(t.get("teacherEmpNo") or "")
-        if t_emp in TARGET_TEACHER_EMPNOS or any(k in t_name for k in TARGET_TEACHER_NAMES):
+        if t_emp in target_empnos or any(k in t_name for k in target_names):
             matched.append(t_name or t_emp)
     return "/".join(matched)
 
 
-def fetch_adjustable_lessons(course: dict):
-    c_name = course["course_name"]
+def fetch_adjustable_lessons(sess: requests.Session, acc_name: str, course: dict):
+    c_name = f"{acc_name}-{course['course_name']}"
     payload = {
         "classId": course["classId"],
         "registerId": course["registerId"],
     }
     try:
-        resp = session.post(LESSON_LIST_URL, json=payload, timeout=20)
+        resp = sess.post(LESSON_LIST_URL, json=payload, timeout=20)
         if resp.status_code in (401, 403):
             return [], f"{c_name}拉取讲次失败: HTTP {resp.status_code} Token可能已失效"
         resp.raise_for_status()
@@ -216,7 +237,15 @@ def fetch_adjustable_lessons(course: dict):
     return adjustable, None
 
 
-def check_lesson(task_name: str, course: dict, lesson_id: str):
+def check_lesson(
+    sess: requests.Session,
+    task_name: str,
+    course: dict,
+    lesson_id: str,
+    filter_item: dict,
+    target_names: list,
+    target_empnos: set,
+):
     hits = []
     seen_items = set()
     pages_fetched = 0
@@ -226,7 +255,7 @@ def check_lesson(task_name: str, course: dict, lesson_id: str):
         payload = {
             "classId": course["classId"],
             "classState": course["classState"],
-            "filterItem": FILTER_ITEM,  # <-- 这里从 {} 改成了 FILTER_ITEM
+            "filterItem": filter_item,
             "lessonId": lesson_id,
             "registerId": course["registerId"],
             "originalClassState": course["classState"],
@@ -234,7 +263,7 @@ def check_lesson(task_name: str, course: dict, lesson_id: str):
             "pageSize": PAGE_SIZE,
         }
         try:
-            resp = session.post(TARGET_LIST_URL, json=payload, timeout=20)
+            resp = sess.post(TARGET_LIST_URL, json=payload, timeout=20)
             if resp.status_code in (401, 403):
                 return hits, f"{task_name}: HTTP {resp.status_code} Token可能已失效"
             resp.raise_for_status()
@@ -268,7 +297,7 @@ def check_lesson(task_name: str, course: dict, lesson_id: str):
             new_item_count += 1
 
             # 1) 过滤老师
-            t_str = match_target_teacher(item.get("teachers"))
+            t_str = match_target_teacher(item.get("teachers"), target_names, target_empnos)
             if not t_str:
                 continue
 
@@ -294,41 +323,77 @@ def check_lesson(task_name: str, course: dict, lesson_id: str):
     return hits, None
 
 
-def main():
-    init_session()
-    all_hit_blocks = []
-    total_lessons_scanned = 0
+def run_account(account: dict) -> bool:
+    """扫描单个账号，返回是否存在致命鉴权错误"""
+    acc_name = account["account_name"]
+    target_names = account["target_teacher_names"]
+    target_empnos = account["target_teacher_empnos"]
+    teachers_label = "/".join(target_names)
 
-    for course in COURSES:
-        c_name = course["course_name"]
-        lessons, fatal_err = fetch_adjustable_lessons(course)
+    sess, init_err = build_session(account)
+    if init_err:
+        log(f"[{acc_name}] 初始化失败: {init_err}")
+        send_telegram(f"⚠️ 学而思监控配置异常【{acc_name}】\n{init_err}")
+        return True
+
+    filter_item = build_filter_item(target_empnos)
+    hit_blocks = []
+    lessons_scanned = 0
+
+    for course in account["courses"]:
+        lessons, fatal_err = fetch_adjustable_lessons(sess, acc_name, course)
         if fatal_err:
-            handle_fatal_error(fatal_err)
+            alert = f"⚠️ 学而思监控鉴权异常【{acc_name}】（请更新 {account['auth_env']}）\n{fatal_err}"
+            notify_mac(f"学而思鉴权异常-{acc_name}", fatal_err)
+            send_telegram(alert)
+            return True
 
         for lesson_label, lesson_id, lesson_name in lessons:
-            total_lessons_scanned += 1
-            task_name = f"{c_name}-{lesson_label}"
-            hits, fatal_err = check_lesson(task_name, course, lesson_id)
+            lessons_scanned += 1
+            task_name = f"{acc_name}-{course['course_name']}-{lesson_label}"
+            hits, fatal_err = check_lesson(
+                sess,
+                task_name,
+                course,
+                lesson_id,
+                filter_item,
+                target_names,
+                target_empnos,
+            )
             if fatal_err:
-                handle_fatal_error(fatal_err)
+                alert = f"⚠️ 学而思监控鉴权异常【{acc_name}】（请更新 {account['auth_env']}）\n{fatal_err}"
+                notify_mac(f"学而思鉴权异常-{acc_name}", fatal_err)
+                send_telegram(alert)
+                return True
 
             if hits:
-                title = f"【{task_name} {lesson_name}】".strip()
-                all_hit_blocks.append(f"{title}\n" + "\n".join(hits))
+                title = f"【{course['course_name']}-{lesson_label} {lesson_name}】".strip()
+                hit_blocks.append(f"{title}\n" + "\n".join(hits))
 
             time.sleep(random.uniform(0.3, 0.6))
 
-    if all_hit_blocks:
+    if hit_blocks:
         msg = (
-            f"🎉 学而思发现张晓婷(S班)可调名额！\n"
+            f"🎉 学而思【{acc_name}】发现 {teachers_label}(S班) 可调名额！\n"
             f"时间：{now_beijing()}\n\n"
-            + "\n\n".join(all_hit_blocks)
+            + "\n\n".join(hit_blocks)
         )
-        log(">>> 本轮汇总命中:\n" + msg)
-        notify_mac("学而思发现张晓婷(S班)空位！", all_hit_blocks[0])
+        log(f">>> 【{acc_name}】本轮汇总命中:\n" + msg)
+        notify_mac(f"学而思【{acc_name}】发现S班空位！", hit_blocks[0])
         send_telegram(msg)
     else:
-        log(f"本轮 {total_lessons_scanned} 讲扫描完毕，暂无张晓婷(S班)可调名额。")
+        log(f"【{acc_name}】本轮 {lessons_scanned} 讲扫描完毕，暂无 {teachers_label}(S班) 可调名额。")
+
+    return False
+
+
+def main():
+    has_fatal = False
+    for account in ACCOUNTS:
+        if run_account(account):
+            has_fatal = True
+    if has_fatal:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
