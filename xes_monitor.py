@@ -16,6 +16,28 @@ TARGET_TEACHER_EMPNOS = {"040096"}
 PAGE_SIZE = 20       # 学而思后端限制为 1~20 的整数
 MAX_PAGES = 40       # 单讲最大翻页保护
 
+# 服务端预过滤：按张晓婷工号(040096) + S班筛选，每讲压缩为 1 页
+FILTER_ITEM = {
+    "adjustClassTimes": [],
+    "adjustTeachers": [
+        {
+            "teacherEmpNo": "040096",
+            "teacherType": 0,
+        }
+    ],
+    "venues": [],
+    "classModelLevelId": "",
+    "classCapacityLabels": [],
+    "classTimes": [],
+    "classConditionDiffs": [
+        {
+            "classModelId": "1460446113373401090",
+            "classModelLevelId": [],
+        }
+    ],
+    "transferTeachers": [],
+}
+
 # 仅监控寒假(7讲) + 春季(15讲)
 COURSES = [
     {
