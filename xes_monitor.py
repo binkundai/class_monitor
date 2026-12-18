@@ -29,12 +29,7 @@ FILTER_ITEM = {
     "classModelLevelId": "",
     "classCapacityLabels": [],
     "classTimes": [],
-    "classConditionDiffs": [
-        {
-            "classModelId": "1460446113373401090",
-            "classModelLevelId": [],
-        }
-    ],
+    "classConditionDiffs": [],  # 置空，避免服务端把真正的 S 班滤掉
     "transferTeachers": [],
 }
 
