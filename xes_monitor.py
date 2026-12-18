@@ -231,7 +231,7 @@ def check_lesson(task_name: str, course: dict, lesson_id: str):
         payload = {
             "classId": course["classId"],
             "classState": course["classState"],
-            "filterItem": {},
+            "filterItem": FILTER_ITEM,  # <-- 这里从 {} 改成了 FILTER_ITEM
             "lessonId": lesson_id,
             "registerId": course["registerId"],
             "originalClassState": course["classState"],
