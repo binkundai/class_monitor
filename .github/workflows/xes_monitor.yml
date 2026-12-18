@@ -1,0 +1,32 @@
+name: XES Class Monitor
+
+on:
+  schedule:
+    # 北京时间 07:00 - 00:59，每 15 分钟错峰运行（对应 UTC 23:00 - 16:59）
+    - cron: '11,26,41,56 0-16,23 * * *'
+    # 北京时间 01:00 补跑（对应 UTC 17:00）
+    - cron: '5 17 * * *'
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install requests
+        run: pip install requests
+
+      - name: Run XES monitor
+        env:
+          XES_AUTH: ${{ secrets.XES_AUTH }}
+          XES_IDENTITY_JSON: ${{ secrets.XES_IDENTITY_JSON }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: python xes_monitor.py
