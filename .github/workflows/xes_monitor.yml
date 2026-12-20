@@ -3,8 +3,8 @@ name: XES Class Monitor
 on:
   schedule:
     # 北京时间 07:03 - 00:48，每 15 分钟一次（错开整点拥堵）
-    - cron: '3,18,33,48 0,7-23 * * *'
-      timezone: 'Asia/Shanghai'
+    #- cron: '3,18,33,48 0,7-23 * * *'
+    #  timezone: 'Asia/Shanghai'
     # 北京时间 01:04 补跑最后一次
     - cron: '4 1 * * *'
       timezone: 'Asia/Shanghai'
