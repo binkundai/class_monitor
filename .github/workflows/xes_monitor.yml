@@ -10,12 +10,26 @@ on:
       timezone: 'Asia/Shanghai'
   workflow_dispatch:
 
+# 避免两轮重叠时推送计数状态互相覆盖
+concurrency:
+  group: xes-monitor
+  cancel-in-progress: false
+
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      # 推送次数状态跨轮传递：同一空位最多推 4 次，消失后重现才重置
+      - name: Restore notify state
+        uses: actions/cache@v4
+        with:
+          path: .xes_notify_state.json
+          key: xes-notify-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            xes-notify-state-
 
       - name: Set up Python
         uses: actions/setup-python@v5
