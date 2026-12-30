@@ -1,0 +1,7 @@
+# 本地运行时的推送计数状态（GitHub Actions 里走 actions/cache，不入库）
+.ledu_notify_state.json
+.xes_notify_state.json
+*.notify_state.json.tmp
+.ledu_notify_state.json.tmp
+.xes_notify_state.json.tmp
+__pycache__/

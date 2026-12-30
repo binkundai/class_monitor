@@ -4,7 +4,10 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 import requests
+
+from notify_state import NotifyState
 
 # ================= 1. 核心配置区 =================
 
@@ -75,6 +78,11 @@ ADJUST_URL = "https://app.ledupeiyou.com/backstage/xes/change/v2/adjust/course/t
 TRANSFER_URL = "https://app.ledupeiyou.com/backstage/xes/changeClass/v1/course/targetList"
 
 AUTH_ERR_KEYWORDS = ("登录", "token", "Token", "失效", "认证", "权限", "鉴权", "过期")
+
+# 推送次数状态文件：同一空位最多推 4 次，消失后重现才重新计数（见 notify_state.py）
+NOTIFY_STATE_FILE = os.environ.get("LEDU_NOTIFY_STATE_FILE", "").strip() or str(
+    Path(__file__).resolve().with_name(".ledu_notify_state.json")
+)
 
 # 从环境变量 / GitHub Secrets 读取敏感凭证
 RAW_AUTH = os.environ.get("LEDU_AUTH", "").strip()
@@ -150,10 +158,12 @@ def notify_mac(title: str, body: str):
 
 
 def send_telegram(text: str):
+    """返回 True=全部发送成功，False=发送失败，None=未配置 Telegram。"""
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         log("未配置 TG_BOT_TOKEN 或 TG_CHAT_ID，跳过 Telegram 推送")
-        return
+        return None
     api = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
+    ok = True
     for i in range(0, len(text), 3800):
         chunk = text[i : i + 3800]
         try:
@@ -164,10 +174,13 @@ def send_telegram(text: str):
             )
             if resp.status_code != 200:
                 log(f"Telegram 推送失败: {resp.status_code} {resp.text}")
+                ok = False
             else:
                 log("Telegram 推送成功")
         except Exception as e:
             log(f"Telegram 推送异常: {e}")
+            ok = False
+    return ok
 
 
 # ================= 3. 整期转班监控 =================
@@ -190,10 +203,16 @@ def build_transfer_payload(class_id: str, register_id: str, page: int) -> dict:
 
 
 def check_transfer_course(course_name: str, class_id: str, register_id: str):
+    """返回 (hits, fatal_err, completed)。
+
+    completed=True 表示本轮完整扫完了该课程，未出现的旧空位可认定已消失。
+    """
     task_name = f"整期转班-{course_name}"
+    scope = f"ledu-transfer:{class_id}"
     hits = []
     seen_class_ids = set()
     pages_fetched = 0
+    completed = False
 
     for page in range(1, MAX_TRANSFER_PAGES + 1):
         try:
@@ -203,7 +222,7 @@ def check_transfer_course(course_name: str, class_id: str, register_id: str):
                 timeout=20,
             )
             if resp.status_code in (401, 403):
-                return hits, f"{task_name}: HTTP {resp.status_code} Token可能已失效"
+                return hits, f"{task_name}: HTTP {resp.status_code} Token可能已失效", False
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:
@@ -215,7 +234,7 @@ def check_transfer_course(course_name: str, class_id: str, register_id: str):
             msg = data.get("error_msg") or data.get("msg") or str(data)
             log(f"[{task_name}] 接口异常 ({error_code}): {msg}")
             if any(k in msg for k in AUTH_ERR_KEYWORDS):
-                return hits, f"{task_name}: ({error_code}) {msg}"
+                return hits, f"{task_name}: ({error_code}) {msg}", False
             break
 
         pages_fetched = page
@@ -223,6 +242,7 @@ def check_transfer_course(course_name: str, class_id: str, register_id: str):
         target_list = res_data.get("targetList") or []
 
         if not target_list:
+            completed = True
             break
 
         new_class_count = 0
@@ -266,10 +286,18 @@ def check_transfer_course(course_name: str, class_id: str, register_id: str):
 
             t_str = "/".join(matched_teachers)
             btn_tag = f"[{button_text}]" if button_text else ""
-            hits.append(f"• {t_str} {btn_tag} {class_name}\n  时间：{display_time}")
+            hit_key = f"{scope}:{cid or f'{class_name}|{display_time}'}"
+            hits.append(
+                {
+                    "key": hit_key,
+                    "scope": scope,
+                    "text": f"• {t_str} {btn_tag} {class_name}\n  时间：{display_time}",
+                }
+            )
 
         # 未满一页说明已是最后一页
         if len(target_list) < TRANSFER_PAGE_SIZE:
+            completed = True
             break
 
         # 防止分页参数未生效导致重复翻页
@@ -280,7 +308,7 @@ def check_transfer_course(course_name: str, class_id: str, register_id: str):
         time.sleep(random.uniform(0.3, 0.6))
 
     log(f"[{task_name}] 完成（扫描 {pages_fetched} 页，共 {len(seen_class_ids)} 个可选班，命中 {len(hits)} 个）")
-    return hits, None
+    return hits, None, completed
 
 
 # ================= 4. 单讲调课监控 =================
@@ -327,10 +355,13 @@ def extract_class_name(detail: dict) -> str:
 
 
 def check_lesson(task_name: str, class_id: str, register_id: str, lesson_id: str):
+    """返回 (hits, fatal_err, completed)，completed 含义同 check_transfer_course。"""
+    scope = f"ledu-adjust:{class_id}:{lesson_id}"
     hits = []
     seen_teachers = set()
     seen_slots = set()
     pages_fetched = 0
+    completed = False
 
     for page in range(1, MAX_ADJUST_PAGES + 1):
         try:
@@ -340,7 +371,7 @@ def check_lesson(task_name: str, class_id: str, register_id: str, lesson_id: str
                 timeout=20,
             )
             if resp.status_code in (401, 403):
-                return hits, f"{task_name}: HTTP {resp.status_code} Token可能已失效"
+                return hits, f"{task_name}: HTTP {resp.status_code} Token可能已失效", False
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:
@@ -352,7 +383,7 @@ def check_lesson(task_name: str, class_id: str, register_id: str, lesson_id: str
             msg = data.get("error_msg") or data.get("msg") or str(data)
             log(f"[{task_name}] 接口异常 ({error_code}): {msg}")
             if any(k in msg for k in AUTH_ERR_KEYWORDS):
-                return hits, f"{task_name}: ({error_code}) {msg}"
+                return hits, f"{task_name}: ({error_code}) {msg}", False
             break
 
         pages_fetched = page
@@ -391,13 +422,21 @@ def check_lesson(task_name: str, class_id: str, register_id: str, lesson_id: str
                 if TIME_KEYWORDS and not any(k in display_time for k in TIME_KEYWORDS):
                     continue
 
-                slot_key = f"{teacher_name}|{class_name}|{display_time}"
+                detail_id = detail.get("classId") or detail.get("lessonId") or ""
+                slot_key = f"{teacher_name}|{class_name}|{display_time}|{detail_id}"
                 if slot_key not in seen_slots:
                     seen_slots.add(slot_key)
                     cls_tag = f"[{class_name}]" if class_name else "[S3A]"
-                    hits.append(f"• {teacher_name}{cls_tag} 余{remain} | {display_time}")
+                    hits.append(
+                        {
+                            "key": f"{scope}:{slot_key}",
+                            "scope": scope,
+                            "text": f"• {teacher_name}{cls_tag} 余{remain} | {display_time}",
+                        }
+                    )
 
         if res_data.get("needMore") != 1:
+            completed = True
             break
 
         if page > 1 and new_teacher_count == 0:
@@ -407,7 +446,7 @@ def check_lesson(task_name: str, class_id: str, register_id: str, lesson_id: str
         time.sleep(random.uniform(0.3, 0.6))
 
     log(f"[{task_name}] 完成（扫描 {pages_fetched} 页，共 {len(seen_teachers)} 位老师，命中 {len(hits)} 条）")
-    return hits, None
+    return hits, None, completed
 
 
 # ================= 5. 主流程 =================
@@ -424,19 +463,36 @@ def main():
         log("错误：环境变量 LEDU_AUTH 为空，请在 GitHub Secrets 中配置")
         sys.exit(1)
 
-    transfer_hit_blocks = []
-    adjust_hit_blocks = []
+    state = NotifyState(NOTIFY_STATE_FILE, log=log)
+    # 清掉已从配置中移除的课程/讲次残留计数
+    valid_prefixes = []
+    for course in COURSES:
+        if course.get("monitor_transfer"):
+            valid_prefixes.append(f"ledu-transfer:{course['classId']}")
+        for _label, lesson_id in course["lessons"]:
+            valid_prefixes.append(f"ledu-adjust:{course['classId']}:{lesson_id}")
+    state.prune_unknown_scopes(valid_prefixes)
+
+    # groups: (类别, 标题, hits)，hits 为 dict 列表（key/scope/text）
+    groups = []
+    completed_scopes = set()
+    current_keys = set()
 
     # 第一步：扫描整期转班（冬 + 春）
     for course in COURSES:
         if not course.get("monitor_transfer"):
             continue
         c_name = course["course_name"]
-        hits, fatal_err = check_transfer_course(c_name, course["classId"], course["registerId"])
+        hits, fatal_err, completed = check_transfer_course(
+            c_name, course["classId"], course["registerId"]
+        )
         if fatal_err:
             handle_fatal_error(fatal_err)
+        if completed:
+            completed_scopes.add(f"ledu-transfer:{course['classId']}")
+        current_keys.update(h["key"] for h in hits)
         if hits:
-            transfer_hit_blocks.append(f"【整期转班 - {c_name}】\n" + "\n".join(hits))
+            groups.append(("transfer", f"【整期转班 - {c_name}】", hits))
         time.sleep(random.uniform(0.5, 1.0))
 
     # 第二步：扫描单讲调课（秋 + 冬 + 春）
@@ -444,14 +500,41 @@ def main():
         c_name = course["course_name"]
         for lesson_label, lesson_id in course["lessons"]:
             task_name = f"{c_name}-{lesson_label}"
-            hits, fatal_err = check_lesson(
+            hits, fatal_err, completed = check_lesson(
                 task_name, course["classId"], course["registerId"], lesson_id
             )
             if fatal_err:
                 handle_fatal_error(fatal_err)
+            if completed:
+                completed_scopes.add(f"ledu-adjust:{course['classId']}:{lesson_id}")
+            current_keys.update(h["key"] for h in hits)
             if hits:
-                adjust_hit_blocks.append(f"【单讲调课 - {task_name}】\n" + "\n".join(hits))
+                groups.append(("adjust", f"【单讲调课 - {task_name}】", hits))
             time.sleep(random.uniform(0.5, 1.0))
+
+    # 完整扫描过却没出现的旧空位 = 已被占用，清除计数；
+    # 日后再次出现（有人转走）会重新从第 1 次开始推送。
+    removed = state.prune_disappeared(current_keys, completed_scopes)
+    for _key, entry in removed:
+        log(f"空位已消失（已被占用），重置推送计数: {entry['label'] or _key}")
+
+    # 同一空位最多推 4 次，超限的本轮不再出现在推送里
+    transfer_hit_blocks = []
+    adjust_hit_blocks = []
+    notified_hits = []
+    suppressed_cnt = 0
+    for kind, title, hits in groups:
+        to_notify, suppressed = state.filter_hits(hits)
+        suppressed_cnt += len(suppressed)
+        if to_notify:
+            notified_hits.extend(to_notify)
+            block = title + "\n" + "\n".join(h["text"] for h in to_notify)
+            if kind == "transfer":
+                transfer_hit_blocks.append(block)
+            else:
+                adjust_hit_blocks.append(block)
+    if suppressed_cnt:
+        log(f"有 {suppressed_cnt} 个空位已推送满 {state.max_notifications} 次，本轮不再推送")
 
     # 汇总推送
     sections = []
@@ -464,11 +547,18 @@ def main():
         msg = f"⏰ 乐读监控命中（{now_beijing()}）\n\n" + "\n\n━━━━━━━━━━\n\n".join(sections)
         log(">>> 本轮汇总命中:\n" + msg)
         notify_mac("乐读发现杨传芬名额！", sections[0])
-        send_telegram(msg)
-    else:
+        sent = send_telegram(msg)
+        # Telegram 未配置时以 Mac 本地通知为准；发送失败则不计数，下轮重试
+        if sent or (sent is None and sys.platform == "darwin"):
+            state.record_notified(notified_hits, now_beijing())
+        else:
+            log("本轮推送未成功，不计入推送次数，下轮将重试")
+    elif not current_keys:
         transfer_cnt = sum(1 for c in COURSES if c.get("monitor_transfer"))
         lesson_cnt = sum(len(c["lessons"]) for c in COURSES)
         log(f"本轮 {transfer_cnt} 期转班 + {lesson_cnt} 讲调课扫描完毕，暂无杨传芬(S3A)名额。")
+
+    state.save()
 
 
 if __name__ == "__main__":

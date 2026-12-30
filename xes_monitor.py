@@ -6,7 +6,10 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 import requests
+
+from notify_state import NotifyState
 
 # ================= 1. 核心配置区 =================
 
@@ -20,6 +23,11 @@ AUTH_ERR_KEYWORDS = ("登录", "token", "Token", "失效", "认证", "权限", "
 
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
+
+# 推送次数状态文件：同一空位最多推 4 次，消失后重现才重新计数（见 notify_state.py）
+NOTIFY_STATE_FILE = os.environ.get("XES_NOTIFY_STATE_FILE", "").strip() or str(
+    Path(__file__).resolve().with_name(".xes_notify_state.json")
+)
 
 BASE_HEADERS = {
     "Host": "mini.speiyou.com",
@@ -120,10 +128,12 @@ def notify_mac(title: str, body: str):
 
 
 def send_telegram(text: str):
+    """返回 True=全部发送成功，False=发送失败，None=未配置 Telegram。"""
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         log("未配置 TG_BOT_TOKEN 或 TG_CHAT_ID，跳过 Telegram 推送")
-        return
+        return None
     api = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
+    ok = True
     for i in range(0, len(text), 3800):
         chunk = text[i : i + 3800]
         try:
@@ -134,10 +144,13 @@ def send_telegram(text: str):
             )
             if resp.status_code != 200:
                 log(f"Telegram 推送失败: {resp.status_code} {resp.text}")
+                ok = False
             else:
                 log("Telegram 推送成功")
         except Exception as e:
             log(f"Telegram 推送异常: {e}")
+            ok = False
+    return ok
 
 
 def build_session(account: dict):
@@ -205,6 +218,8 @@ def match_target_teacher(teachers: list, target_names: list, target_empnos: set)
 
 
 def fetch_adjustable_lessons(sess: requests.Session, acc_name: str, course: dict):
+    """返回 (lessons, fatal_err, ok)。ok=False 表示本轮没拿到讲次列表，
+    不能据此认定旧空位已消失。"""
     c_name = f"{acc_name}-{course['course_name']}"
     payload = {
         "classId": course["classId"],
@@ -213,19 +228,19 @@ def fetch_adjustable_lessons(sess: requests.Session, acc_name: str, course: dict
     try:
         resp = sess.post(LESSON_LIST_URL, json=payload, timeout=20)
         if resp.status_code in (401, 403):
-            return [], f"{c_name}拉取讲次失败: HTTP {resp.status_code} Token可能已失效"
+            return [], f"{c_name}拉取讲次失败: HTTP {resp.status_code} Token可能已失效", False
         resp.raise_for_status()
         data = resp.json()
     except Exception as e:
         log(f"[{c_name}] 拉取讲次列表异常: {e}")
-        return [], None
+        return [], None, False
 
     if data.get("error_code") != 0:
         msg = data.get("error_msg") or data.get("msg") or str(data)
         log(f"[{c_name}] 拉取讲次接口异常: {msg}")
         if any(k in msg for k in AUTH_ERR_KEYWORDS):
-            return [], f"{c_name}: {msg}"
-        return [], None
+            return [], f"{c_name}: {msg}", False
+        return [], None, False
 
     lessons = (data.get("data") or {}).get("lessons") or []
     adjustable = [
@@ -234,22 +249,28 @@ def fetch_adjustable_lessons(sess: requests.Session, acc_name: str, course: dict
         if ls.get("canAdjust") == 1 and ls.get("lessonId")
     ]
     log(f"[{c_name}] 获取到 {len(adjustable)}/{len(lessons)} 讲可调课次")
-    return adjustable, None
+    return adjustable, None, True
 
 
 def check_lesson(
     sess: requests.Session,
     task_name: str,
+    scope: str,
     course: dict,
     lesson_id: str,
     filter_item: dict,
     target_names: list,
     target_empnos: set,
 ):
+    """返回 (hits, fatal_err, completed)。
+
+    completed=True 表示本轮完整扫完了这一讲，未出现的旧空位可认定已消失。
+    """
     hits = []
     seen_items = set()
     pages_fetched = 0
     total_count = 0
+    completed = False
 
     for page in range(1, MAX_PAGES + 1):
         payload = {
@@ -265,7 +286,7 @@ def check_lesson(
         try:
             resp = sess.post(TARGET_LIST_URL, json=payload, timeout=20)
             if resp.status_code in (401, 403):
-                return hits, f"{task_name}: HTTP {resp.status_code} Token可能已失效"
+                return hits, f"{task_name}: HTTP {resp.status_code} Token可能已失效", False
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:
@@ -276,7 +297,7 @@ def check_lesson(
             msg = data.get("error_msg") or data.get("msg") or str(data)
             log(f"[{task_name}] 接口异常: {msg}")
             if any(k in msg for k in AUTH_ERR_KEYWORDS):
-                return hits, f"{task_name}: {msg}"
+                return hits, f"{task_name}: {msg}", False
             break
 
         pages_fetched = page
@@ -286,6 +307,7 @@ def check_lesson(
         target_list = res_data.get("targetList") or []
 
         if not target_list:
+            completed = True
             break
 
         new_item_count = 0
@@ -310,9 +332,16 @@ def check_lesson(
             venue = item.get("venue") or "教室未知"
             cat = item.get("categoryName") or ""
             orig_tag = "[本班]" if item.get("isOriginal") == 1 else ""
-            hits.append(f"• {t_str}{orig_tag} | {class_name}\n  {time_str} | {venue} ({cat})")
+            hits.append(
+                {
+                    "key": f"{scope}:{item_key}",
+                    "scope": scope,
+                    "text": f"• {t_str}{orig_tag} | {class_name}\n  {time_str} | {venue} ({cat})",
+                }
+            )
 
         if page * actual_page_size >= total_count or len(target_list) < actual_page_size:
+            completed = True
             break
         if page > 1 and new_item_count == 0:
             break
@@ -320,10 +349,10 @@ def check_lesson(
         time.sleep(random.uniform(0.15, 0.3))
 
     log(f"[{task_name}] 完成（扫 {pages_fetched} 页，共 {len(seen_items)}/{total_count} 条，命中 {len(hits)} 条）")
-    return hits, None
+    return hits, None, completed
 
 
-def run_account(account: dict) -> bool:
+def run_account(account: dict, state: NotifyState) -> bool:
     """扫描单个账号，返回是否存在致命鉴权错误"""
     acc_name = account["account_name"]
     target_names = account["target_teacher_names"]
@@ -337,23 +366,33 @@ def run_account(account: dict) -> bool:
         return True
 
     filter_item = build_filter_item(target_empnos)
-    hit_blocks = []
+    groups = []  # (标题, hits)
+    completed_scopes = set()
+    current_keys = set()
     lessons_scanned = 0
 
     for course in account["courses"]:
-        lessons, fatal_err = fetch_adjustable_lessons(sess, acc_name, course)
+        course_prefix = f"xes:{acc_name}:{course['classId']}:"
+        lessons, fatal_err, fetch_ok = fetch_adjustable_lessons(sess, acc_name, course)
         if fatal_err:
             alert = f"⚠️ 学而思监控鉴权异常【{acc_name}】（请更新 {account['auth_env']}）\n{fatal_err}"
             notify_mac(f"学而思鉴权异常-{acc_name}", fatal_err)
             send_telegram(alert)
             return True
+        if fetch_ok:
+            # 已不可调课的讲次，其旧空位认定已消失，重置计数
+            valid_scopes = {f"{course_prefix}{lesson_id}" for _l, lesson_id, _n in lessons}
+            for _key, entry in state.prune_scopes_not_in(course_prefix, valid_scopes):
+                log(f"讲次已不可调，重置推送计数: {entry['label'] or _key}")
 
         for lesson_label, lesson_id, lesson_name in lessons:
             lessons_scanned += 1
             task_name = f"{acc_name}-{course['course_name']}-{lesson_label}"
-            hits, fatal_err = check_lesson(
+            scope = f"{course_prefix}{lesson_id}"
+            hits, fatal_err, completed = check_lesson(
                 sess,
                 task_name,
+                scope,
                 course,
                 lesson_id,
                 filter_item,
@@ -366,11 +405,35 @@ def run_account(account: dict) -> bool:
                 send_telegram(alert)
                 return True
 
+            if completed:
+                completed_scopes.add(scope)
+            current_keys.update(h["key"] for h in hits)
             if hits:
                 title = f"【{course['course_name']}-{lesson_label} {lesson_name}】".strip()
-                hit_blocks.append(f"{title}\n" + "\n".join(hits))
+                groups.append((title, hits))
 
             time.sleep(random.uniform(0.3, 0.6))
+
+    # 完整扫描过却没出现的旧空位 = 已被占用，清除计数；
+    # 日后再次出现（有人转走）会重新从第 1 次开始推送。
+    for _key, entry in state.prune_disappeared(current_keys, completed_scopes):
+        log(f"空位已消失（已被占用），重置推送计数: {entry['label'] or _key}")
+
+    # 同一空位最多推 4 次，超限的本轮不再出现在推送里
+    hit_blocks = []
+    notified_hits = []
+    suppressed_cnt = 0
+    for title, hits in groups:
+        to_notify, suppressed = state.filter_hits(hits)
+        suppressed_cnt += len(suppressed)
+        if to_notify:
+            notified_hits.extend(to_notify)
+            hit_blocks.append(title + "\n" + "\n".join(h["text"] for h in to_notify))
+    if suppressed_cnt:
+        log(
+            f"【{acc_name}】有 {suppressed_cnt} 个空位已推送满 "
+            f"{state.max_notifications} 次，本轮不再推送"
+        )
 
     if hit_blocks:
         msg = (
@@ -380,17 +443,33 @@ def run_account(account: dict) -> bool:
         )
         log(f">>> 【{acc_name}】本轮汇总命中:\n" + msg)
         notify_mac(f"学而思【{acc_name}】发现S班空位！", hit_blocks[0])
-        send_telegram(msg)
-    else:
+        sent = send_telegram(msg)
+        # Telegram 未配置时以 Mac 本地通知为准；发送失败则不计数，下轮重试
+        if sent or (sent is None and sys.platform == "darwin"):
+            state.record_notified(notified_hits, now_beijing())
+        else:
+            log(f"【{acc_name}】本轮推送未成功，不计入推送次数，下轮将重试")
+    elif not current_keys:
         log(f"【{acc_name}】本轮 {lessons_scanned} 讲扫描完毕，暂无 {teachers_label}(S班) 可调名额。")
 
+    # 每个账号扫完立即落盘，避免另一个账号鉴权失败时丢失本账号计数
+    state.save()
     return False
 
 
 def main():
+    state = NotifyState(NOTIFY_STATE_FILE, log=log)
+    # 清掉已从配置中移除的账号/课程残留计数
+    valid_prefixes = [
+        f"xes:{account['account_name']}:{course['classId']}:"
+        for account in ACCOUNTS
+        for course in account["courses"]
+    ]
+    state.prune_unknown_scopes(valid_prefixes)
+
     has_fatal = False
     for account in ACCOUNTS:
-        if run_account(account):
+        if run_account(account, state):
             has_fatal = True
     if has_fatal:
         sys.exit(1)
